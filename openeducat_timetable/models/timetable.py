@@ -40,7 +40,7 @@ class OpSession(models.Model):
 
     name = fields.Char(compute='_compute_name', string='Name', store=True)
     timing_id = fields.Many2one(
-        'op.timing', 'Timing', required=True, track_visibility="onchange")
+        'op.timing', 'Timing', track_visibility="onchange")
     start_datetime = fields.Datetime(
         'Start Time', required=True,
         default=lambda self: fields.Datetime.now())
@@ -49,11 +49,11 @@ class OpSession(models.Model):
     course_id = fields.Many2one(
         'op.course', 'Course', required=True)
     faculty_id = fields.Many2one(
-        'op.faculty', 'Faculty', required=True)
+        'op.faculty', 'Faculty')
     batch_id = fields.Many2one(
         'op.batch', 'Batch', required=True)
     subject_id = fields.Many2one(
-        'op.subject', 'Subject', required=True)
+        'op.subject', 'Subject')
     classroom_id = fields.Many2one(
         'op.classroom', 'Classroom')
     color = fields.Integer('Color Index')
@@ -72,13 +72,23 @@ class OpSession(models.Model):
             record.type = fields.Datetime.from_string(
                 record.start_datetime).strftime("%A")
 
-    @api.depends('faculty_id', 'subject_id', 'start_datetime')
+    @api.depends('faculty_id', 'subject_id', 'timing_id', 'start_datetime',
+                 'batch_id.code')
     def _compute_name(self):
         for session in self:
             if session.faculty_id and session.subject_id \
-                    and session.start_datetime:
+                    and session.timing_id and session.start_datetime:
                 session.name = session.faculty_id.name + ':' + \
-                    session.subject_id.name + ':' + str(session.timing_id.name)
+                    session.subject_id.name + ':' + session.timing_id.name
+            elif session.start_datetime:
+                # A session without faculty, subject or timing (a one-off
+                # face-to-face day): the batch code and the local date.
+                day = fields.Datetime.context_timestamp(
+                    session, session.start_datetime).date()
+                session.name = ' '.join(filter(None, [
+                    session.batch_id.code, fields.Date.to_string(day)]))
+            else:
+                session.name = False
 
     # For record rule on student and faculty dashboard
     @api.depends('batch_id', 'faculty_id', 'user_ids.child_ids')
@@ -111,47 +121,22 @@ class OpSession(models.Model):
 
     @api.constrains('start_datetime', 'end_datetime')
     def _check_date_time(self):
-        if self.start_datetime > self.end_datetime:
-            raise ValidationError(_(
-                'End Time cannot be set before Start Time.'))
+        for session in self:
+            if session.start_datetime > session.end_datetime:
+                raise ValidationError(_(
+                    'End Time cannot be set before Start Time.'))
 
-    @api.model_create_multi
-    def create(self, vals_list):
-        records = super(OpSession, self).create(vals_list)
-        for res in records:
-            mfids = res.message_follower_ids
-            partner_val = []
-            partner_ids = []
-            for val in mfids:
-                partner_val.append(val.partner_id.id)
-            if res.faculty_id and res.faculty_id.user_id:
-                partner_ids.append(res.faculty_id.user_id.partner_id.id)
-            if res.batch_id and res.course_id:
-                course_val = self.env['op.student.course'].search([
-                    ('batch_id', '=', res.batch_id.id),
-                    ('course_id', '=', res.course_id.id)
-                ])
-                for val in course_val:
-                    if val.student_id.user_id:
-                        partner_ids.append(
-                            val.student_id.user_id.partner_id.id)
-            subtype_id = self.env['mail.message.subtype'].sudo().search([
-                ('name', '=', 'Discussions')])
-            if partner_ids and subtype_id:
-                for partner in partner_ids:
-                    if partner in partner_val:
-                        continue
-                    self.env['mail.followers'].sudo().create({
-                        'res_model': res._name,
-                        'res_id': res.id,
-                        'partner_id': partner,
-                        'subtype_ids': [[6, 0, [subtype_id[0].id]]]
-                    })
-        return records
+    # BITVAX: no create() that follows the session with the faculty and the
+    # students' users, and no write() that emails them on every change of a
+    # confirmed or cancelled session (notify_user). Creating, confirming or
+    # cancelling a session writes to nobody; notify_user() stays callable.
 
     @api.onchange('course_id')
     def onchange_course(self):
-        self.batch_id = False
+        # Odoo 18 runs the onchanges when a new record opens: only empty the
+        # batch when it does not belong to the course.
+        if self.batch_id.course_id != self.course_id:
+            self.batch_id = False
 
     def notify_user(self):
         for session in self:
@@ -172,11 +157,3 @@ class OpSession(models.Model):
     def get_subject(self):
         return 'lacture of ' + self.faculty_id.name + \
             ' for ' + self.subject_id.name + ' is ' + self.state
-
-    @api.model
-    def write(self, vals):
-        data = super(OpSession,
-                     self.with_context(check_move_validity=False)).write(vals)
-        if self.state not in ('draft', 'done'):
-            self.notify_user()
-        return data
